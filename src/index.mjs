@@ -16,14 +16,17 @@
  */
 
 import { createInterface } from 'node:readline';
+import { realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 
 const SERVER_INFO = {
   name: 'hekatekey-mcp',
-  version: '0.2.1',
+  version: '0.2.2',
 };
 
-const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const PRIVATE_JWK_MEMBERS = new Set(['d', 'p', 'q', 'dp', 'dq', 'qi', 'k', 'priv']);
+const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 
 function b64urlEncode(bytes) {
   return Buffer.from(bytes).toString('base64url');
@@ -31,7 +34,11 @@ function b64urlEncode(bytes) {
 
 function b64urlDecodeJson(segment) {
   const raw = Buffer.from(segment, 'base64url').toString('utf8');
-  return JSON.parse(raw);
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('JWT segment must decode to a JSON object');
+  }
+  return parsed;
 }
 
 export function extractActChain(act, maxDepth = 16) {
@@ -157,7 +164,10 @@ function authHeaders(sessionCookieOverride, contentType = null) {
 }
 
 async function fetchJson(url, options = {}) {
-  const resp = await fetch(url, options);
+  const resp = await fetch(url, {
+    ...options,
+    signal: options.signal ?? AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
+  });
   const text = await resp.text();
   let json = null;
   try {
@@ -166,6 +176,15 @@ async function fetchJson(url, options = {}) {
     json = { raw: text.slice(0, 1000) };
   }
   return { status: resp.status, ok: resp.ok, body: json };
+}
+
+async function validatePublicJwks(jwks) {
+  if (!jwks || typeof jwks !== 'object' || Array.isArray(jwks) || !Array.isArray(jwks.keys) || jwks.keys.length === 0) {
+    throw new Error('jwks must be a JWK Set object with a non-empty "keys" array');
+  }
+  for (const key of jwks.keys) {
+    await computeJwkThumbprint(key);
+  }
 }
 
 const TOOLS = [
@@ -234,14 +253,16 @@ const TOOLS = [
       properties: {
         base_url: { type: 'string', description: 'HekateKey server URL (defaults to HEKATEKEY_URL)' },
         name: { type: 'string', description: 'Human-readable agent name (e.g. refund-subagent)' },
-        sponsor_user_id: { type: 'string', description: 'UUID of the active human sponsor in the organization' },
-        scopes: { type: 'array', items: { type: 'string' }, description: 'Hard maximum allowed scopes' },
-        resources: { type: 'array', items: { type: 'string' }, description: 'Hard maximum allowed RFC 8707 target MCP/API resource URLs' },
+        description: { type: 'string', description: 'What the agent is for (optional, up to 1000 characters)' },
+        sponsor_user_id: { type: 'string', description: 'UUID of the active human sponsor in the organization (optional; defaults to the signed-in caller)' },
+        scopes: { type: 'array', items: { type: 'string' }, description: 'Hard maximum allowed scopes (optional)' },
+        resources: { type: 'array', items: { type: 'string' }, description: 'Hard maximum allowed RFC 8707 target MCP/API resource URLs (optional)' },
         may_act_for: { type: 'string', enum: ['none', 'sponsor', 'members'], description: 'Who this agent may delegate on behalf of (default: sponsor)' },
         jwks: { type: 'object', description: 'Public JWKS object ({ keys: [...] }) for private_key_jwt authentication' },
         dpop_bound_access_tokens: { type: 'boolean', description: 'Require DPoP sender-constrained access tokens (default: true)' },
+        expires_at: { type: 'string', description: 'Optional ISO-8601 expiry timestamp (at most 1 year ahead; server default 90 days)' },
       },
-      required: ['name', 'sponsor_user_id', 'scopes', 'resources', 'jwks'],
+      required: ['name', 'jwks'],
     },
   },
   {
@@ -353,21 +374,22 @@ async function handleToolCall(name, args = {}) {
     }
     case 'register_agent': {
       const base = resolveBaseUrl(args.base_url);
-      // Validate JWKS has zero private keys before sending over the wire
-      if (Array.isArray(args.jwks?.keys)) {
-        for (const k of args.jwks.keys) {
-          await computeJwkThumbprint(k);
-        }
+      if (!String(args.name || '').trim()) {
+        throw new Error('name is required');
       }
+      // Strictly validate public JWKS (and reject any private key material) before sending over the wire
+      await validatePublicJwks(args.jwks);
       const payload = {
-        name: args.name,
-        sponsorUserId: args.sponsor_user_id,
-        scopes: args.scopes,
-        resources: args.resources,
+        name: String(args.name),
+        scopes: Array.isArray(args.scopes) ? args.scopes : [],
+        resources: Array.isArray(args.resources) ? args.resources : [],
         mayActFor: args.may_act_for || 'sponsor',
         dpopBoundAccessTokens: args.dpop_bound_access_tokens ?? true,
         jwks: args.jwks,
       };
+      if (args.sponsor_user_id) payload.sponsorUserId = String(args.sponsor_user_id);
+      if (args.description !== undefined) payload.description = String(args.description);
+      if (args.expires_at) payload.expiresAt = String(args.expires_at);
       const res = await fetchJson(`${base}/organizations/current/agents`, {
         method: 'POST',
         headers: authHeaders(null, 'application/json'),
@@ -380,7 +402,11 @@ async function handleToolCall(name, args = {}) {
     }
     case 'disable_agent': {
       const base = resolveBaseUrl(args.base_url);
-      const agentId = encodeURIComponent(String(args.agent_id || ''));
+      const rawAgentId = String(args.agent_id || '').trim();
+      if (!rawAgentId) {
+        throw new Error('agent_id is required');
+      }
+      const agentId = encodeURIComponent(rawAgentId);
       const res = await fetchJson(`${base}/organizations/current/agents/${agentId}/disable`, {
         method: 'POST',
         headers: authHeaders(null, 'application/json'),
@@ -521,7 +547,16 @@ export function startStdioServer() {
   });
 }
 
-// Only start stdio loop when executed directly
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Only start stdio loop when executed directly (including via symlinks / npx bin)
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+}
+
+if (isMainModule()) {
   startStdioServer();
 }

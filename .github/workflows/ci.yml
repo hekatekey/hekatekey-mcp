@@ -33,6 +33,9 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Read package version
+        id: pkg
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
       - name: Build and push multi-arch MCP image
         uses: docker/build-push-action@v6
         with:
@@ -41,4 +44,4 @@ jobs:
           push: true
           tags: |
             ghcr.io/hekatekey/hekatekey-mcp:latest
-            ghcr.io/hekatekey/hekatekey-mcp:0.2.1
+            ghcr.io/hekatekey/hekatekey-mcp:${{ steps.pkg.outputs.version }}
