@@ -21,7 +21,7 @@ import { pathToFileURL } from 'node:url';
 
 const SERVER_INFO = {
   name: 'hekatekey-mcp',
-  version: '0.2.2',
+  version: '0.2.3',
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];

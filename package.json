@@ -1,6 +1,6 @@
 {
   "name": "@hekatekey/mcp",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Official Model Context Protocol (MCP) server for HekateKey — inspect AI agent RFC 8693 act chains & ML-DSA-65 tokens, compute RFC 7638 AKP thumbprints, audit MCP OAuth 2.1 discovery, manage sponsor-bound agents, and trigger the instant kill switch.",
   "type": "module",
   "license": "Apache-2.0",
