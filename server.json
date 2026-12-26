@@ -3,7 +3,7 @@
   "name": "io.github.hekatekey/hekatekey-mcp",
   "title": "HekateKey MCP Server",
   "description": "Inspect AI agent RFC 8693 delegations, ML-DSA-65 tokens, and trigger the HekateKey kill switch.",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "websiteUrl": "https://hekatekey.dev",
   "repository": {
     "url": "https://github.com/hekatekey/hekatekey-mcp",
@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/hekatekey/hekatekey-mcp:0.2.3",
+      "identifier": "ghcr.io/hekatekey/hekatekey-mcp:0.2.4",
       "transport": {
         "type": "stdio"
       },
