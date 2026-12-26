@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { computeJwkThumbprint, inspectToken, handleRpcMessage } from '../src/index.mjs';
+import { computeJwkThumbprint, inspectToken, handleRpcMessage, resolveTargetUrl } from '../src/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'src', 'index.mjs');
@@ -306,6 +306,79 @@ test('all live HTTP tools (discovery, health, list_agents, register_agent, disab
     });
     assert.equal(badProto.result.isError, true);
     assert.match(badProto.result.content[0].text, /http:\/\/ or https:\/\//);
+
+    // 8. Authenticated tools refuse sending session cookie to any origin other than HEKATEKEY_URL
+    const foreignOrigin = await handleRpcMessage({
+      jsonrpc: '2.0', id: 13, method: 'tools/call',
+      params: { name: 'list_agents', arguments: { base_url: 'https://other.example.com' } },
+    });
+    assert.equal(foreignOrigin.result.isError, true);
+    assert.match(foreignOrigin.result.content[0].text, /configured HEKATEKEY_URL origin/);
+
+    // 9. Private / metadata IPs and URL credentials/query are refused
+    const metadataProbe = await handleRpcMessage({
+      jsonrpc: '2.0', id: 14, method: 'tools/call',
+      params: { name: 'check_discovery', arguments: { base_url: 'http://169.254.169.254' } },
+    });
+    assert.equal(metadataProbe.result.isError, true);
+    assert.match(metadataProbe.result.content[0].text, /private or non-public address/);
+
+    const withCreds = await handleRpcMessage({
+      jsonrpc: '2.0', id: 15, method: 'tools/call',
+      params: { name: 'check_health', arguments: { base_url: 'https://user:pass@auth.example.com' } },
+    });
+    assert.equal(withCreds.result.isError, true);
+    assert.match(withCreds.result.content[0].text, /credentials, query parameters, or fragments/);
+
+    // 10. Null arguments do not throw unhandled TypeError
+    const nullArgs = await handleRpcMessage({
+      jsonrpc: '2.0', id: 16, method: 'tools/call',
+      params: { name: 'list_agents', arguments: null },
+    });
+    assert.equal(nullArgs.result.isError, false);
+
+    // 11. inspectToken warns on alg=none, HS256, empty signature, and future nbf
+    const noneJwt = `${Buffer.from(JSON.stringify({ alg: 'none', typ: 'at+jwt' })).toString('base64url')}.${Buffer.from(JSON.stringify({ sub: 'u1', nbf: 1900000000, exp: 2000000000, cnf: { jkt: 'abc' } })).toString('base64url')}.`;
+    const noneOut = inspectToken(noneJwt, 1800000000);
+    assert.ok(noneOut.warnings.some((w) => /none/i.test(w)));
+    assert.ok(noneOut.warnings.some((w) => /empty JWS signature/i.test(w)));
+    assert.ok(noneOut.warnings.some((w) => /not valid before/i.test(w)));
+
+    const hmacJwt = makeFakeJwt({ alg: 'HS256', typ: 'at+jwt' }, { sub: 'u1', exp: 2000000000, cnf: { jkt: 'abc' } });
+    const hmacOut = inspectToken(hmacJwt, 1800000000);
+    assert.ok(hmacOut.warnings.some((w) => /symmetric HMAC/i.test(w)));
+
+    // 12. computeJwkThumbprint rejects non-string RFC 7638 members
+    await assert.rejects(() => computeJwkThumbprint({ kty: 'OKP', crv: 'Ed25519', x: 123 }), /Unsupported or incomplete/);
+
+    // 13. server.json declares HEKATEKEY_SESSION and HEKATEKEY_MCP_ALLOW_LOOPBACK and matches package.json version
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    const srvJson = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'server.json'), 'utf8'));
+    assert.equal(srvJson.version, pkgJson.version);
+    assert.ok(srvJson.packages[0].environmentVariables.some((v) => v.name === 'HEKATEKEY_SESSION'));
+    assert.ok(srvJson.packages[0].environmentVariables.some((v) => v.name === 'HEKATEKEY_MCP_ALLOW_LOOPBACK'));
+    assert.ok(!srvJson.packages[0].environmentVariables.some((v) => v.name === 'HEKATEKEY_API_KEY'));
+
+    // 14. Configured private-network HEKATEKEY_URL is allowed; same private IP from another origin is refused
+    process.env.HEKATEKEY_URL = 'https://10.0.0.5:8443';
+    assert.equal(
+      await resolveTargetUrl(undefined, { authenticated: true }),
+      'https://10.0.0.5:8443',
+    );
+    assert.equal(
+      await resolveTargetUrl('https://10.0.0.5:8443', { authenticated: false }),
+      'https://10.0.0.5:8443',
+    );
+    process.env.HEKATEKEY_URL = 'https://auth.example.com';
+    await assert.rejects(
+      () => resolveTargetUrl('https://10.0.0.5:8443', { authenticated: false }),
+      /private or non-public address/,
+    );
+    delete process.env.HEKATEKEY_URL;
+    await assert.rejects(
+      () => resolveTargetUrl('https://10.0.0.5:8443', { authenticated: false }),
+      /private or non-public address/,
+    );
   } finally {
     if (prevUrl === undefined) delete process.env.HEKATEKEY_URL; else process.env.HEKATEKEY_URL = prevUrl;
     if (prevSession === undefined) delete process.env.HEKATEKEY_SESSION; else process.env.HEKATEKEY_SESSION = prevSession;
