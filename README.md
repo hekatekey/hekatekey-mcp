@@ -65,6 +65,12 @@ node src/index.mjs
 
 Offline tools (`inspect_token` and `compute_jwk_thumbprint`) work immediately with **zero environment variables**. Live org management tools use `HEKATEKEY_URL` and `HEKATEKEY_SESSION`.
 
+### Environment Variables & URL Rules
+
+- **`HEKATEKEY_URL`**: Base URL of your HekateKey instance. Authenticated tools (`list_agents`, `register_agent`, `disable_agent`) only send `HEKATEKEY_SESSION` to this configured origin (and require `https://` outside loopback). The configured origin may live on an internal/private network (RFC 1918, ULA, or loopback).
+- **`HEKATEKEY_SESSION`**: Session cookie value for authenticated agent management tools.
+- **`HEKATEKEY_MCP_ALLOW_LOOPBACK`**: Set to `1` to allow unauthenticated `check_health` and `check_discovery` calls against loopback `base_url` targets (such as `http://localhost:8080`) when `HEKATEKEY_URL` is not configured for that origin. Without `HEKATEKEY_URL` or `HEKATEKEY_MCP_ALLOW_LOOPBACK=1`, loopback and private-network `base_url` targets are refused.
+
 ## License & Brand
 
 - **Source code:** [Apache License, Version 2.0](https://github.com/hekatekey/hekatekey-mcp/blob/main/LICENSE).

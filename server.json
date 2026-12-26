@@ -24,10 +24,16 @@
           "isSecret": false
         },
         {
-          "name": "HEKATEKEY_API_KEY",
-          "description": "HekateKey organization API key for agent registration and kill switch operations.",
+          "name": "HEKATEKEY_SESSION",
+          "description": "Authenticated HekateKey session cookie value for agent listing, registration, and kill switch operations.",
           "isRequired": false,
           "isSecret": true
+        },
+        {
+          "name": "HEKATEKEY_MCP_ALLOW_LOOPBACK",
+          "description": "Set to 1 to allow unauthenticated check_health and check_discovery calls to loopback URLs (such as http://localhost) when HEKATEKEY_URL is not set to that origin.",
+          "isRequired": false,
+          "isSecret": false
         }
       ]
     }

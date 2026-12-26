@@ -17,6 +17,8 @@
 
 import { createInterface } from 'node:readline';
 import { realpathSync } from 'node:fs';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { pathToFileURL } from 'node:url';
 
 const SERVER_INFO = {
@@ -27,6 +29,7 @@ const SERVER_INFO = {
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const PRIVATE_JWK_MEMBERS = new Set(['d', 'p', 'q', 'dp', 'dq', 'qi', 'k', 'priv']);
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
 
 function b64urlEncode(bytes) {
   return Buffer.from(bytes).toString('base64url');
@@ -57,6 +60,10 @@ export function extractActChain(act, maxDepth = 16) {
   return chain;
 }
 
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
 export async function computeJwkThumbprint(jwk) {
   if (!jwk || typeof jwk !== 'object' || Array.isArray(jwk)) {
     throw new Error('JWK must be a JSON object');
@@ -67,16 +74,16 @@ export async function computeJwkThumbprint(jwk) {
     }
   }
   let canonical;
-  if (jwk.kty === 'AKP' && jwk.alg && jwk.pub) {
+  if (jwk.kty === 'AKP' && isNonEmptyString(jwk.alg) && isNonEmptyString(jwk.pub)) {
     canonical = JSON.stringify({ alg: jwk.alg, kty: 'AKP', pub: jwk.pub });
-  } else if (jwk.kty === 'EC' && jwk.crv && jwk.x && jwk.y) {
+  } else if (jwk.kty === 'EC' && isNonEmptyString(jwk.crv) && isNonEmptyString(jwk.x) && isNonEmptyString(jwk.y)) {
     canonical = JSON.stringify({ crv: jwk.crv, kty: 'EC', x: jwk.x, y: jwk.y });
-  } else if (jwk.kty === 'RSA' && jwk.e && jwk.n) {
+  } else if (jwk.kty === 'RSA' && isNonEmptyString(jwk.e) && isNonEmptyString(jwk.n)) {
     canonical = JSON.stringify({ e: jwk.e, kty: 'RSA', n: jwk.n });
-  } else if (jwk.kty === 'OKP' && jwk.crv && jwk.x) {
+  } else if (jwk.kty === 'OKP' && isNonEmptyString(jwk.crv) && isNonEmptyString(jwk.x)) {
     canonical = JSON.stringify({ crv: jwk.crv, kty: 'OKP', x: jwk.x });
   } else {
-    throw new Error(`Unsupported or incomplete public JWK (kty="${jwk.kty || ''}")`);
+    throw new Error(`Unsupported or incomplete public JWK (kty="${typeof jwk.kty === 'string' ? jwk.kty : ''}")`);
   }
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
   return {
@@ -111,12 +118,26 @@ export function inspectToken(token, nowSeconds = Math.floor(Date.now() / 1000)) 
       ? { type: 'mtls', x5t_s256: cnf['x5t#S256'] }
       : { type: 'none (bearer)' };
 
+  const signatureBytes = Buffer.from(parts[2], 'base64url').length;
+  const nbf = typeof claims.nbf === 'number' ? claims.nbf : null;
+
   const warnings = [];
+  if (!alg || alg.toLowerCase() === 'none') {
+    warnings.push('Token uses missing or "none" signing algorithm.');
+  } else if (/^HS/i.test(alg)) {
+    warnings.push(`Token uses symmetric HMAC algorithm (${alg}) instead of asymmetric signing.`);
+  }
+  if (signatureBytes === 0) {
+    warnings.push('Token has an empty JWS signature segment.');
+  }
   if (senderConstraint.type === 'none (bearer)') {
     warnings.push('Token has no DPoP (cnf.jkt) or mTLS (cnf.x5t#S256) sender constraint.');
   }
   if (expired === true) {
     warnings.push(`Token expired ${nowSeconds - exp}s ago.`);
+  }
+  if (nbf !== null && nowSeconds < nbf) {
+    warnings.push(`Token is not valid before ${new Date(nbf * 1000).toISOString()} (${nbf - nowSeconds}s in the future).`);
   }
   if (actChain.length > 0 && !claims.sub) {
     warnings.push('Delegated act claim present without human/subject sub claim.');
@@ -135,22 +156,151 @@ export function inspectToken(token, nowSeconds = Math.floor(Date.now() / 1000)) 
     authorization_details: claims.authorization_details ?? null,
     expires_at: exp ? new Date(exp * 1000).toISOString() : null,
     expired,
-    signature_bytes: Buffer.from(parts[2], 'base64url').length,
+    signature_bytes: signatureBytes,
     warnings,
     note: 'Offline structural inspection only. Verify cryptographic signatures against issuer JWKS using hekatekey-resource.',
   };
 }
 
-function resolveBaseUrl(override) {
-  const url = (override || process.env.HEKATEKEY_URL || '').trim().replace(/\/+$/, '');
-  if (!url) {
+function stripBrackets(hostname) {
+  return hostname.startsWith('[') && hostname.endsWith(']')
+    ? hostname.slice(1, -1)
+    : hostname;
+}
+
+function parseIpv4Bytes(ip) {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return nums;
+}
+
+function extractMappedIpv4(ip) {
+  const lower = ip.toLowerCase();
+  if (!lower.startsWith('::ffff:')) return null;
+  const rest = lower.slice('::ffff:'.length);
+  if (rest.includes('.')) return parseIpv4Bytes(rest);
+  const hex = rest.split(':');
+  if (hex.length !== 2) return null;
+  const hi = Number.parseInt(hex[0], 16);
+  const lo = Number.parseInt(hex[1], 16);
+  if (Number.isNaN(hi) || Number.isNaN(lo)) return null;
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+
+function isLoopbackAddress(ip) {
+  const raw = stripBrackets(ip).toLowerCase();
+  if (raw === '::1' || raw === '0:0:0:0:0:0:0:1') return true;
+  const v4 = parseIpv4Bytes(raw) ?? extractMappedIpv4(raw);
+  return v4 !== null && v4[0] === 127;
+}
+
+function isForbiddenAddress(ip, allowLoopback) {
+  const raw = stripBrackets(ip).toLowerCase();
+  if (isLoopbackAddress(raw)) return !allowLoopback;
+  const v4 = parseIpv4Bytes(raw) ?? extractMappedIpv4(raw);
+  if (v4) {
+    const [a, b, c] = v4;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 (cloud metadata / link-local)
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+    if (a === 198 && b === 51 && c === 100) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    if (a >= 224) return true; // multicast & reserved
+    return false;
+  }
+  // IPv6 special ranges
+  if (raw === '::' || raw === '0:0:0:0:0:0:0:0') return true;
+  if (raw.startsWith('fc') || raw.startsWith('fd')) return true; // ULA fc00::/7
+  if (/^fe[89ab]/i.test(raw)) return true; // link-local fe80::/10
+  if (raw.startsWith('ff')) return true; // multicast ff00::/8
+  if (raw.startsWith('64:ff9b:')) return true; // NAT64
+  return false;
+}
+
+function isLoopbackHostname(hostname) {
+  const host = stripBrackets(hostname).toLowerCase();
+  return host === 'localhost' || isLoopbackAddress(host);
+}
+
+function parseConfiguredBaseUrl() {
+  const configured = (process.env.HEKATEKEY_URL || '').trim().replace(/\/+$/, '');
+  if (!configured) return null;
+  const parsed = new URL(configured);
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('HEKATEKEY_URL must use http:// or https://');
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('HEKATEKEY_URL must not contain credentials, query parameters, or fragments');
+  }
+  return { url: configured, parsed };
+}
+
+export async function resolveTargetUrl(override, { authenticated = false } = {}) {
+  const configured = parseConfiguredBaseUrl();
+  let raw;
+  if (authenticated) {
+    if (!configured) {
+      throw new Error('HEKATEKEY_URL must be configured for authenticated agent management tools.');
+    }
+    raw = (override || configured.url).trim().replace(/\/+$/, '');
+  } else {
+    raw = (override || configured?.url || '').trim().replace(/\/+$/, '');
+  }
+  if (!raw) {
     throw new Error('Missing HekateKey server URL. Pass `base_url` or set HEKATEKEY_URL.');
   }
-  const parsed = new URL(url);
+  const parsed = new URL(raw);
   if (!['http:', 'https:'].includes(parsed.protocol)) {
     throw new Error('base_url must use http:// or https://');
   }
-  return url;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('base_url must not contain credentials, query parameters, or fragments');
+  }
+  const matchesConfiguredOrigin =
+    configured !== null && parsed.origin === configured.parsed.origin;
+  if (authenticated && !matchesConfiguredOrigin) {
+    throw new Error('Authenticated tools only send credentials to the configured HEKATEKEY_URL origin.');
+  }
+  const loopbackHost = isLoopbackHostname(parsed.hostname);
+  if (authenticated && parsed.protocol === 'http:' && !loopbackHost) {
+    throw new Error('Authenticated tools require https:// for non-loopback hosts.');
+  }
+  if (matchesConfiguredOrigin) {
+    // The configured HEKATEKEY_URL origin was chosen by the operator and may
+    // live on an internal/private network (RFC 1918, ULA, or loopback).
+    return raw;
+  }
+
+  const allowLoopback = process.env.HEKATEKEY_MCP_ALLOW_LOOPBACK === '1';
+
+  // Known limitation: lookup() and the subsequent fetch() resolve DNS
+  // independently, so a record that rebinds between the two calls is not
+  // pinned. Only unauthenticated tools (check_discovery, check_health) can
+  // target non-configured origins.
+  const host = stripBrackets(parsed.hostname);
+  if (isIP(host)) {
+    if (isForbiddenAddress(host, allowLoopback)) {
+      throw new Error(`Refusing request to private or non-public address (${host}).`);
+    }
+  } else {
+    const addresses = await lookup(host, { all: true });
+    if (addresses.length === 0) {
+      throw new Error(`Could not resolve host (${host}).`);
+    }
+    for (const entry of addresses) {
+      if (isForbiddenAddress(entry.address, allowLoopback)) {
+        throw new Error(`Refusing request to private or non-public address (${entry.address}).`);
+      }
+    }
+  }
+  return raw;
 }
 
 function authHeaders(sessionCookieOverride, contentType = null) {
@@ -163,12 +313,31 @@ function authHeaders(sessionCookieOverride, contentType = null) {
   return headers;
 }
 
+async function readBoundedText(resp) {
+  if (!resp.body) return '';
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`Response exceeded ${MAX_RESPONSE_BYTES} byte limit`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 async function fetchJson(url, options = {}) {
   const resp = await fetch(url, {
     ...options,
+    redirect: 'error',
     signal: options.signal ?? AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
   });
-  const text = await resp.text();
+  const text = await readBoundedText(resp);
   let json = null;
   try {
     json = text ? JSON.parse(text) : null;
@@ -314,7 +483,8 @@ const PROMPTS = [
   },
 ];
 
-async function handleToolCall(name, args = {}) {
+async function handleToolCall(name, rawArgs = {}) {
+  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
   switch (name) {
     case 'inspect_token': {
       const result = inspectToken(args.token);
@@ -325,7 +495,7 @@ async function handleToolCall(name, args = {}) {
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     }
     case 'check_discovery': {
-      const base = resolveBaseUrl(args.base_url);
+      const base = await resolveTargetUrl(args.base_url, { authenticated: false });
       const kind = args.kind || 'oidc';
       const suffix = kind === 'oauth'
         ? '/.well-known/oauth-authorization-server'
@@ -351,7 +521,7 @@ async function handleToolCall(name, args = {}) {
       };
     }
     case 'check_health': {
-      const base = resolveBaseUrl(args.base_url);
+      const base = await resolveTargetUrl(args.base_url, { authenticated: false });
       const [healthz, readyz] = await Promise.all([
         fetchJson(`${base}/healthz`),
         fetchJson(`${base}/readyz`),
@@ -362,7 +532,7 @@ async function handleToolCall(name, args = {}) {
       };
     }
     case 'list_agents': {
-      const base = resolveBaseUrl(args.base_url);
+      const base = await resolveTargetUrl(args.base_url, { authenticated: true });
       const res = await fetchJson(`${base}/organizations/current/agents`, {
         method: 'GET',
         headers: authHeaders(),
@@ -373,7 +543,7 @@ async function handleToolCall(name, args = {}) {
       };
     }
     case 'register_agent': {
-      const base = resolveBaseUrl(args.base_url);
+      const base = await resolveTargetUrl(args.base_url, { authenticated: true });
       if (!String(args.name || '').trim()) {
         throw new Error('name is required');
       }
@@ -401,7 +571,7 @@ async function handleToolCall(name, args = {}) {
       };
     }
     case 'disable_agent': {
-      const base = resolveBaseUrl(args.base_url);
+      const base = await resolveTargetUrl(args.base_url, { authenticated: true });
       const rawAgentId = String(args.agent_id || '').trim();
       if (!rawAgentId) {
         throw new Error('agent_id is required');

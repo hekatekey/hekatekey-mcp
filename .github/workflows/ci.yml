@@ -8,8 +8,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write
 
 jobs:
   test:
@@ -20,11 +18,26 @@ jobs:
         with:
           node-version: "22"
       - run: npm test
+      - name: Verify manifest and package versions match
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const srv = JSON.parse(fs.readFileSync("server.json", "utf8")).version;
+            const src = fs.readFileSync("src/index.mjs", "utf8").match(/version:\s*\x27([^\x27]+)\x27/)?.[1];
+            if (pkg !== srv || pkg !== src) {
+              console.error("Version mismatch:", { pkg, srv, src });
+              process.exit(1);
+            }
+          '
 
   docker:
     needs: test
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     outputs:
       version: ${{ steps.pkg.outputs.version }}
     steps:
@@ -53,6 +66,9 @@ jobs:
     needs: docker
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     env:
       MCP_PUBLISHER_VERSION: v1.8.42
     steps:
